@@ -4,20 +4,25 @@ import QuartzCore
 import SpeakCore
 import SwiftUI
 
+private enum AnchorKind: String {
+    case caret
+    case field
+}
+
 /// Where the HUD is pinned while it is visible.
 private enum HUDAnchor {
-    /// Bottom-center of the screen with the pointer, the default when no caret is known.
+    /// Bottom-center of the screen with the pointer, the default when no target is known.
     case fallback(visibleFrame: NSRect)
-    /// Bottom edge pinned above the caret; grows upward.
-    case above(bottomY: CGFloat, caretMinX: CGFloat, visibleFrame: NSRect)
-    /// Top edge pinned below the caret; grows downward.
-    case below(topY: CGFloat, caretMinX: CGFloat, visibleFrame: NSRect)
+    /// Bottom edge pinned above the target; grows upward.
+    case above(bottomY: CGFloat, targetX: CGFloat, kind: AnchorKind, visibleFrame: NSRect)
+    /// Top edge pinned below the target; grows downward.
+    case below(topY: CGFloat, targetX: CGFloat, kind: AnchorKind, visibleFrame: NSRect)
 
     var label: String {
         switch self {
         case .fallback: "default"
-        case .above: "caret-above"
-        case .below: "caret-below"
+        case .above(_, _, let kind, _): "\(kind.rawValue)-above"
+        case .below(_, _, let kind, _): "\(kind.rawValue)-below"
         }
     }
 }
@@ -101,16 +106,19 @@ final class HUDPanelController {
         panel.collectionBehavior = behavior
     }
 
-    /// Tooltip-style: above the caret when the fully expanded HUD fits there, otherwise
-    /// below it. Falls back to the default position when no caret rect is available.
+    /// Tooltip-style: above the target when the fully expanded HUD fits there, otherwise
+    /// below it. Falls back to the default position when neither caret nor text box is known.
     private func chooseAnchor() -> HUDAnchor? {
-        if let (caret, screen) = Self.caretRect() {
+        if let (rect, screen, kind) = Self.anchorTarget() {
             let visible = screen.visibleFrame
             let needed = max(currentSize.height, Self.maxExpandedHeight)
-            if caret.maxY + Self.gap + needed <= visible.maxY - Self.edgeMargin {
-                return .above(bottomY: caret.maxY + Self.gap, caretMinX: caret.minX, visibleFrame: visible)
+            // For an exact caret, shift left by our inner padding so the text lines up with the caret.
+            // For a focused text box, align flush with the box's left edge (it already has its own padding).
+            let targetX = kind == .caret ? rect.minX - Self.horizontalPadding : rect.minX
+            if rect.maxY + Self.gap + needed <= visible.maxY - Self.edgeMargin {
+                return .above(bottomY: rect.maxY + Self.gap, targetX: targetX, kind: kind, visibleFrame: visible)
             }
-            return .below(topY: caret.minY - Self.gap, caretMinX: caret.minX, visibleFrame: visible)
+            return .below(topY: rect.minY - Self.gap, targetX: targetX, kind: kind, visibleFrame: visible)
         }
         guard let screen = NSScreen.withPointer else { return nil }
         return .fallback(visibleFrame: screen.visibleFrame)
@@ -129,13 +137,13 @@ final class HUDPanelController {
         case .fallback(let visible):
             // Bottom-center of the screen that has the pointer.
             origin = NSPoint(x: visible.midX - size.width / 2, y: visible.minY + 72)
-        case .above(let bottomY, let minX, let visible):
+        case .above(let bottomY, let targetX, _, let visible):
             let y = min(bottomY, visible.maxY - Self.edgeMargin - size.height)
-            origin = NSPoint(x: Self.clampedX(minX: minX, width: size.width, in: visible),
+            origin = NSPoint(x: Self.clampedX(targetX: targetX, width: size.width, in: visible),
                              y: max(y, visible.minY + Self.edgeMargin))
-        case .below(let topY, let minX, let visible):
+        case .below(let topY, let targetX, _, let visible):
             let y = topY - size.height
-            origin = NSPoint(x: Self.clampedX(minX: minX, width: size.width, in: visible),
+            origin = NSPoint(x: Self.clampedX(targetX: targetX, width: size.width, in: visible),
                              y: max(min(y, visible.maxY - Self.edgeMargin - size.height), visible.minY + Self.edgeMargin))
         }
         if panel.frame.origin != origin {
@@ -143,16 +151,16 @@ final class HUDPanelController {
         }
     }
 
-    private static func clampedX(minX: CGFloat, width: CGFloat, in visible: NSRect) -> CGFloat {
+    private static func clampedX(targetX: CGFloat, width: CGFloat, in visible: NSRect) -> CGFloat {
         let lower = visible.minX + edgeMargin
         let upper = visible.maxX - width - edgeMargin
         guard upper >= lower else { return lower }
-        return min(max(minX - horizontalPadding, lower), upper)
+        return min(max(targetX, lower), upper)
     }
 
-    /// The insertion point (or selection) of the focused text element, in AppKit screen
-    /// coordinates, with the screen it is on. Nil when Accessibility doesn't expose it.
-    private static func caretRect() -> (NSRect, NSScreen)? {
+    /// Finds the best Accessibility anchor for the focused element: exact caret bounds first,
+    /// then the focused text box's own frame when caret bounds aren't exposed.
+    private static func anchorTarget() -> (NSRect, NSScreen, AnchorKind)? {
         guard AXIsProcessTrusted() else { return nil }
         // Ask the frontmost app for its own focus, as delivery does: system-wide focus
         // can follow Speak's own panels.
@@ -167,6 +175,18 @@ final class HUDPanelController {
         let element = unsafeDowncast(focused, to: AXUIElement.self)
         AXUIElementSetMessagingTimeout(element, axTimeout)
 
+        if let axRect = caretAXRect(of: element), let (rect, screen) = toAppKit(axRect) {
+            return (rect, screen, .caret)
+        }
+        if let axRect = fieldAXRect(of: element), let (rect, screen) = toAppKit(axRect),
+           rect.width <= screen.visibleFrame.width * 0.9,
+           rect.height <= screen.visibleFrame.height * 0.5 {
+            return (rect, screen, .field)
+        }
+        return nil
+    }
+
+    private static func caretAXRect(of element: AXUIElement) -> CGRect? {
         var rangeValue: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeValue) == .success,
               let rangeValue, CFGetTypeID(rangeValue) == AXValueGetTypeID() else { return nil }
@@ -175,35 +195,79 @@ final class HUDPanelController {
         guard AXValueGetValue(unsafeDowncast(rangeValue, to: AXValue.self), .cfRange, &selection),
               selection.location >= 0 else { return nil }
 
-        var axRect: CGRect?
         if selection.length > 0 {
             // A selection: anchor to the whole selected span.
-            if let rect = bounds(of: element, for: selection), isUsable(rect, allowWide: true) { axRect = rect }
-        } else {
-            // An insertion point: a zero-length range gives the caret rect.
-            if let rect = bounds(of: element, for: CFRange(location: selection.location, length: 0)),
-               isUsable(rect, allowWide: false) {
-                axRect = rect
-            } else if let rect = bounds(of: element, for: CFRange(location: selection.location, length: 1)),
-                      isUsable(rect, allowWide: false) {
-                // Some apps only answer for a real character; the caret is at its leading edge.
-                axRect = CGRect(x: rect.minX, y: rect.minY, width: 0, height: rect.height)
-            } else if selection.location > 0,
-                      let rect = bounds(of: element, for: CFRange(location: selection.location - 1, length: 1)),
-                      isUsable(rect, allowWide: false) {
-                // End of a line or field: use the trailing edge of the previous character.
-                axRect = CGRect(x: rect.maxX, y: rect.minY, width: 0, height: rect.height)
+            if let rect = bounds(of: element, for: selection), isUsable(rect, allowWide: true) { return rect }
+            return nil
+        }
+        // An insertion point: a zero-length range gives the caret rect.
+        if let rect = bounds(of: element, for: CFRange(location: selection.location, length: 0)),
+           isUsable(rect, allowWide: false) {
+            return rect
+        }
+        if let rect = bounds(of: element, for: CFRange(location: selection.location, length: 1)),
+           isUsable(rect, allowWide: false) {
+            // Some apps only answer for a real character; the caret is at its leading edge.
+            return CGRect(x: rect.minX, y: rect.minY, width: 0, height: rect.height)
+        }
+        if selection.location > 0,
+           let rect = bounds(of: element, for: CFRange(location: selection.location - 1, length: 1)),
+           isUsable(rect, allowWide: false) {
+            // End of a line or field: use the trailing edge of the previous character.
+            return CGRect(x: rect.maxX, y: rect.minY, width: 0, height: rect.height)
+        }
+        return nil
+    }
+
+    private static let textInputRoles: Set<String> = [
+        kAXTextFieldRole as String,
+        kAXTextAreaRole as String,
+        kAXComboBoxRole as String,
+        "AXSearchField",
+    ]
+
+    /// The focused text input's own frame in AX coordinates, used when caret bounds aren't exposed.
+    private static func fieldAXRect(of element: AXUIElement) -> CGRect? {
+        var isTextInput = false
+        var roleValue: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleValue) == .success,
+           let role = roleValue as? String, textInputRoles.contains(role) {
+            isTextInput = true
+        }
+        if !isTextInput {
+            var editableValue: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableValue) == .success,
+               let editable = editableValue as? Bool, editable {
+                isTextInput = true
             }
         }
-        guard let axRect else { return nil }
+        guard isTextInput else { return nil }
 
-        // AX uses Quartz global coordinates (origin top-left of the primary display, y down).
+        var posValue: CFTypeRef?
+        var sizeValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posValue) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeValue) == .success,
+              let posValue, CFGetTypeID(posValue) == AXValueGetTypeID(),
+              let sizeValue, CFGetTypeID(sizeValue) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(unsafeDowncast(posValue, to: AXValue.self), .cgPoint, &origin),
+              AXValueGetValue(unsafeDowncast(sizeValue, to: AXValue.self), .cgSize, &size) else { return nil }
+        let rect = CGRect(origin: origin, size: size)
+        let values = [rect.minX, rect.minY, rect.width, rect.height]
+        guard values.allSatisfy({ $0.isFinite }),
+              rect.width >= 40, rect.height >= 16, rect.height <= 400 else { return nil }
+        return rect
+    }
+
+    /// Converts a Quartz/AX rect (origin top-left of primary display) to AppKit screen coordinates.
+    private static func toAppKit(_ axRect: CGRect) -> (NSRect, NSScreen)? {
         guard let primaryHeight = NSScreen.screens.first?.frame.height else { return nil }
-        let caret = NSRect(x: axRect.minX, y: primaryHeight - axRect.minY - axRect.height,
-                           width: axRect.width, height: axRect.height)
-        let center = NSPoint(x: caret.midX, y: caret.midY)
+        let rect = NSRect(x: axRect.minX, y: primaryHeight - axRect.minY - axRect.height,
+                          width: axRect.width, height: axRect.height)
+        let center = NSPoint(x: rect.midX, y: rect.midY)
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) else { return nil }
-        return (caret, screen)
+        return (rect, screen)
     }
 
     private static func bounds(of element: AXUIElement, for range: CFRange) -> CGRect? {
