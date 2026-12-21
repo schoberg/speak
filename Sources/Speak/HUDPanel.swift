@@ -112,9 +112,8 @@ final class HUDPanelController {
         if let (rect, screen, kind) = Self.anchorTarget() {
             let visible = screen.visibleFrame
             let needed = max(currentSize.height, Self.maxExpandedHeight)
-            // For an exact caret, shift left by our inner padding so the text lines up with the caret.
-            // For a focused text box, align flush with the box's left edge (it already has its own padding).
-            let targetX = kind == .caret ? rect.minX - Self.horizontalPadding : rect.minX
+            // Shift left by our inner padding so the HUD's text lines up with the caret or text-area leading edge.
+            let targetX = rect.minX - Self.horizontalPadding
             if rect.maxY + Self.gap + needed <= visible.maxY - Self.edgeMargin {
                 return .above(bottomY: rect.maxY + Self.gap, targetX: targetX, kind: kind, visibleFrame: visible)
             }
