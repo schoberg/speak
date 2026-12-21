@@ -9,9 +9,9 @@ private enum HUDAnchor {
     /// Bottom-center of the screen with the pointer, the default when no caret is known.
     case fallback(visibleFrame: NSRect)
     /// Bottom edge pinned above the caret; grows upward.
-    case above(bottomY: CGFloat, caretMidX: CGFloat, visibleFrame: NSRect)
+    case above(bottomY: CGFloat, caretMinX: CGFloat, visibleFrame: NSRect)
     /// Top edge pinned below the caret; grows downward.
-    case below(topY: CGFloat, caretMidX: CGFloat, visibleFrame: NSRect)
+    case below(topY: CGFloat, caretMinX: CGFloat, visibleFrame: NSRect)
 
     var label: String {
         switch self {
@@ -106,9 +106,9 @@ final class HUDPanelController {
             let visible = screen.visibleFrame
             let needed = max(currentSize.height, Self.maxExpandedHeight)
             if caret.maxY + Self.gap + needed <= visible.maxY - Self.edgeMargin {
-                return .above(bottomY: caret.maxY + Self.gap, caretMidX: caret.midX, visibleFrame: visible)
+                return .above(bottomY: caret.maxY + Self.gap, caretMinX: caret.minX, visibleFrame: visible)
             }
-            return .below(topY: caret.minY - Self.gap, caretMidX: caret.midX, visibleFrame: visible)
+            return .below(topY: caret.minY - Self.gap, caretMinX: caret.minX, visibleFrame: visible)
         }
         guard let screen = NSScreen.withPointer else { return nil }
         return .fallback(visibleFrame: screen.visibleFrame)
@@ -127,13 +127,13 @@ final class HUDPanelController {
         case .fallback(let visible):
             // Bottom-center of the screen that has the pointer.
             origin = NSPoint(x: visible.midX - size.width / 2, y: visible.minY + 72)
-        case .above(let bottomY, let midX, let visible):
+        case .above(let bottomY, let minX, let visible):
             let y = min(bottomY, visible.maxY - Self.edgeMargin - size.height)
-            origin = NSPoint(x: Self.clampedX(midX: midX, width: size.width, in: visible),
+            origin = NSPoint(x: Self.clampedX(minX: minX, width: size.width, in: visible),
                              y: max(y, visible.minY + Self.edgeMargin))
-        case .below(let topY, let midX, let visible):
+        case .below(let topY, let minX, let visible):
             let y = topY - size.height
-            origin = NSPoint(x: Self.clampedX(midX: midX, width: size.width, in: visible),
+            origin = NSPoint(x: Self.clampedX(minX: minX, width: size.width, in: visible),
                              y: max(min(y, visible.maxY - Self.edgeMargin - size.height), visible.minY + Self.edgeMargin))
         }
         if panel.frame.origin != origin {
@@ -141,11 +141,11 @@ final class HUDPanelController {
         }
     }
 
-    private static func clampedX(midX: CGFloat, width: CGFloat, in visible: NSRect) -> CGFloat {
+    private static func clampedX(minX: CGFloat, width: CGFloat, in visible: NSRect) -> CGFloat {
         let lower = visible.minX + edgeMargin
         let upper = visible.maxX - width - edgeMargin
         guard upper >= lower else { return lower }
-        return min(max(midX - width / 2, lower), upper)
+        return min(max(minX, lower), upper)
     }
 
     /// The insertion point (or selection) of the focused text element, in AppKit screen
