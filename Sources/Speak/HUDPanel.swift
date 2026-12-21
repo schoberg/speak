@@ -4,6 +4,19 @@ import QuartzCore
 import SpeakCore
 import SwiftUI
 
+/// Where the floating dictation HUD appears.
+enum HUDPosition: String, CaseIterable {
+    case nearInput
+    case bottomCenter
+
+    var title: String {
+        switch self {
+        case .nearInput: "Near input"
+        case .bottomCenter: "Bottom center"
+        }
+    }
+}
+
 private enum AnchorKind: String {
     case caret
     case field
@@ -33,6 +46,7 @@ private enum HUDAnchor {
 @MainActor
 final class HUDPanelController {
     private let panel: NSPanel
+    private let position: () -> HUDPosition
     private var anchor: HUDAnchor?
     private var resizeObserver: NSObjectProtocol?
 
@@ -45,7 +59,8 @@ final class HUDPanelController {
     /// A hung app answers Accessibility queries slowly; don't hold up showing the HUD.
     private static let axTimeout: Float = 0.25
 
-    init(controller: SessionController, openSettings: @escaping () -> Void) {
+    init(controller: SessionController, position: @escaping () -> HUDPosition, openSettings: @escaping () -> Void) {
+        self.position = position
         panel = HUDWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 96),
                           styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: true)
         panel.isFloatingPanel = true
@@ -109,7 +124,7 @@ final class HUDPanelController {
     /// Tooltip-style: above the target when the fully expanded HUD fits there, otherwise
     /// below it. Falls back to the default position when neither caret nor text box is known.
     private func chooseAnchor() -> HUDAnchor? {
-        if let (rect, screen, kind) = Self.anchorTarget() {
+        if position() == .nearInput, let (rect, screen, kind) = Self.anchorTarget() {
             let visible = screen.visibleFrame
             let needed = max(currentSize.height, Self.maxExpandedHeight)
             // Shift left by our inner padding so the HUD's text lines up with the caret or text-area leading edge.
