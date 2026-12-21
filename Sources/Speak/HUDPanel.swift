@@ -1,13 +1,42 @@
 import AppKit
+import ApplicationServices
 import QuartzCore
 import SpeakCore
 import SwiftUI
 
-/// A small floating panel at the bottom of the screen with the pointer. It never
-/// becomes key or activates Speak, so typing keeps going to the user's app.
+/// Where the HUD is pinned while it is visible.
+private enum HUDAnchor {
+    /// Bottom-center of the screen with the pointer, the default when no caret is known.
+    case fallback(visibleFrame: NSRect)
+    /// Bottom edge pinned above the caret; grows upward.
+    case above(bottomY: CGFloat, caretMidX: CGFloat, visibleFrame: NSRect)
+    /// Top edge pinned below the caret; grows downward.
+    case below(topY: CGFloat, caretMidX: CGFloat, visibleFrame: NSRect)
+
+    var label: String {
+        switch self {
+        case .fallback: "default"
+        case .above: "caret-above"
+        case .below: "caret-below"
+        }
+    }
+}
+
+/// A small floating panel that sits near the typing cursor, or at the bottom of the
+/// screen with the pointer when the app doesn't expose one. It never becomes key or
+/// activates Speak, so typing keeps going to the user's app.
 @MainActor
 final class HUDPanelController {
     private let panel: NSPanel
+    private var anchor: HUDAnchor?
+    private var resizeObserver: NSObjectProtocol?
+
+    private static let gap: CGFloat = 16
+    private static let edgeMargin: CGFloat = 12
+    /// Listening header plus two lines of partial text.
+    private static let maxExpandedHeight: CGFloat = 96
+    /// A hung app answers Accessibility queries slowly; don't hold up showing the HUD.
+    private static let axTimeout: Float = 0.25
 
     init(controller: SessionController, openSettings: @escaping () -> Void) {
         panel = HUDWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 96),
@@ -26,21 +55,34 @@ final class HUDPanelController {
         // A direct callback rather than observation tracking: a re-subscription
         // chain that breaks once would leave the HUD hidden for good.
         controller.hud.onContentChange = { [weak self] in self?.update($0) }
+        // The hosting view resizes the panel as its content changes. AppKit keeps the
+        // top-left corner fixed, so re-pin the anchored edge after every resize.
+        resizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResizeNotification, object: panel, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyAnchor() }
+        }
     }
 
     private func update(_ content: HUDContent?) {
         guard content != nil else {
             panel.orderOut(nil)
+            anchor = nil
             return
         }
         let wasVisible = panel.isVisible
         if !wasVisible {
-            position()
+            anchor = chooseAnchor()
+            applyAnchor()
             rejoinAllSpaces()
         }
         panel.orderFrontRegardless()
-        if !wasVisible {
-            Log.session.info("hud shown visible=\(self.panel.isVisible, privacy: .public) activeSpace=\(self.panel.isOnActiveSpace, privacy: .public) occluded=\(!self.panel.occlusionState.contains(.visible), privacy: .public) y=\(Int(self.panel.frame.minY), privacy: .public)")
+        if wasVisible {
+            // Lay out the new content now so the resize (and re-pinning) happens before drawing.
+            panel.contentView?.layoutSubtreeIfNeeded()
+            applyAnchor()
+        } else {
+            Log.session.info("hud shown visible=\(self.panel.isVisible, privacy: .public) activeSpace=\(self.panel.isOnActiveSpace, privacy: .public) occluded=\(!self.panel.occlusionState.contains(.visible), privacy: .public) y=\(Int(self.panel.frame.minY), privacy: .public) anchor=\(self.anchor?.label ?? "none", privacy: .public)")
         }
     }
 
@@ -57,12 +99,133 @@ final class HUDPanelController {
         panel.collectionBehavior = behavior
     }
 
-    /// Bottom-center of the screen that has the pointer.
-    private func position() {
-        guard let screen = NSScreen.withPointer else { return }
-        let frame = screen.visibleFrame
-        let size = panel.contentView?.fittingSize ?? panel.frame.size
-        panel.setFrameOrigin(NSPoint(x: frame.midX - size.width / 2, y: frame.minY + 72))
+    /// Tooltip-style: above the caret when the fully expanded HUD fits there, otherwise
+    /// below it. Falls back to the default position when no caret rect is available.
+    private func chooseAnchor() -> HUDAnchor? {
+        if let (caret, screen) = Self.caretRect() {
+            let visible = screen.visibleFrame
+            let needed = max(currentSize.height, Self.maxExpandedHeight)
+            if caret.maxY + Self.gap + needed <= visible.maxY - Self.edgeMargin {
+                return .above(bottomY: caret.maxY + Self.gap, caretMidX: caret.midX, visibleFrame: visible)
+            }
+            return .below(topY: caret.minY - Self.gap, caretMidX: caret.midX, visibleFrame: visible)
+        }
+        guard let screen = NSScreen.withPointer else { return nil }
+        return .fallback(visibleFrame: screen.visibleFrame)
+    }
+
+    private var currentSize: NSSize {
+        panel.frame.size
+    }
+
+    /// Places the panel for the current anchor and size, keeping it inside the screen.
+    private func applyAnchor() {
+        guard let anchor else { return }
+        let size = currentSize
+        let origin: NSPoint
+        switch anchor {
+        case .fallback(let visible):
+            // Bottom-center of the screen that has the pointer.
+            origin = NSPoint(x: visible.midX - size.width / 2, y: visible.minY + 72)
+        case .above(let bottomY, let midX, let visible):
+            let y = min(bottomY, visible.maxY - Self.edgeMargin - size.height)
+            origin = NSPoint(x: Self.clampedX(midX: midX, width: size.width, in: visible),
+                             y: max(y, visible.minY + Self.edgeMargin))
+        case .below(let topY, let midX, let visible):
+            let y = topY - size.height
+            origin = NSPoint(x: Self.clampedX(midX: midX, width: size.width, in: visible),
+                             y: max(min(y, visible.maxY - Self.edgeMargin - size.height), visible.minY + Self.edgeMargin))
+        }
+        if panel.frame.origin != origin {
+            panel.setFrameOrigin(origin)
+        }
+    }
+
+    private static func clampedX(midX: CGFloat, width: CGFloat, in visible: NSRect) -> CGFloat {
+        let lower = visible.minX + edgeMargin
+        let upper = visible.maxX - width - edgeMargin
+        guard upper >= lower else { return lower }
+        return min(max(midX - width / 2, lower), upper)
+    }
+
+    /// The insertion point (or selection) of the focused text element, in AppKit screen
+    /// coordinates, with the screen it is on. Nil when Accessibility doesn't expose it.
+    private static func caretRect() -> (NSRect, NSScreen)? {
+        guard AXIsProcessTrusted() else { return nil }
+        // Ask the frontmost app for its own focus, as delivery does: system-wide focus
+        // can follow Speak's own panels.
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let root = frontPID.flatMap { $0 == ownPID ? nil : AXUIElementCreateApplication($0) } ?? AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(root, axTimeout)
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+        // Safe: the type ID was checked above.
+        let element = unsafeDowncast(focused, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(element, axTimeout)
+
+        var rangeValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeValue) == .success,
+              let rangeValue, CFGetTypeID(rangeValue) == AXValueGetTypeID() else { return nil }
+        var selection = CFRange()
+        // Safe: the type ID was checked above.
+        guard AXValueGetValue(unsafeDowncast(rangeValue, to: AXValue.self), .cfRange, &selection),
+              selection.location >= 0 else { return nil }
+
+        var axRect: CGRect?
+        if selection.length > 0 {
+            // A selection: anchor to the whole selected span.
+            if let rect = bounds(of: element, for: selection), isUsable(rect, allowWide: true) { axRect = rect }
+        } else {
+            // An insertion point: a zero-length range gives the caret rect.
+            if let rect = bounds(of: element, for: CFRange(location: selection.location, length: 0)),
+               isUsable(rect, allowWide: false) {
+                axRect = rect
+            } else if let rect = bounds(of: element, for: CFRange(location: selection.location, length: 1)),
+                      isUsable(rect, allowWide: false) {
+                // Some apps only answer for a real character; the caret is at its leading edge.
+                axRect = CGRect(x: rect.minX, y: rect.minY, width: 0, height: rect.height)
+            } else if selection.location > 0,
+                      let rect = bounds(of: element, for: CFRange(location: selection.location - 1, length: 1)),
+                      isUsable(rect, allowWide: false) {
+                // End of a line or field: use the trailing edge of the previous character.
+                axRect = CGRect(x: rect.maxX, y: rect.minY, width: 0, height: rect.height)
+            }
+        }
+        guard let axRect else { return nil }
+
+        // AX uses Quartz global coordinates (origin top-left of the primary display, y down).
+        guard let primaryHeight = NSScreen.screens.first?.frame.height else { return nil }
+        let caret = NSRect(x: axRect.minX, y: primaryHeight - axRect.minY - axRect.height,
+                           width: axRect.width, height: axRect.height)
+        let center = NSPoint(x: caret.midX, y: caret.midY)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) else { return nil }
+        return (caret, screen)
+    }
+
+    private static func bounds(of element: AXUIElement, for range: CFRange) -> CGRect? {
+        var range = range
+        guard let parameter = AXValueCreate(.cfRange, &range) else { return nil }
+        var value: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(
+            element, kAXBoundsForRangeParameterizedAttribute as CFString, parameter, &value) == .success,
+            let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var rect = CGRect.zero
+        // Safe: the type ID was checked above.
+        guard AXValueGetValue(unsafeDowncast(value, to: AXValue.self), .cgRect, &rect) else { return nil }
+        return rect
+    }
+
+    /// Rejects empty or bogus rects some apps return when they don't really support caret bounds.
+    private static func isUsable(_ rect: CGRect, allowWide: Bool) -> Bool {
+        let values = [rect.minX, rect.minY, rect.width, rect.height]
+        guard values.allSatisfy({ $0.isFinite }) else { return false }
+        if rect.origin == .zero && rect.size == .zero { return false }
+        guard rect.height >= 4, rect.height <= 200, rect.width >= 0 else { return false }
+        // A caret is a thin line; a wide rect for a zero-length range is the field, not the caret.
+        if !allowWide, rect.width > 40 { return false }
+        return true
     }
 }
 
