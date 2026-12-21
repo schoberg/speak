@@ -33,6 +33,8 @@ final class HUDPanelController {
 
     private static let gap: CGFloat = 16
     private static let edgeMargin: CGFloat = 12
+    /// Matches HUDView's horizontal padding so the inner text aligns with the caret.
+    static let horizontalPadding: CGFloat = 16
     /// Listening header plus two lines of partial text.
     private static let maxExpandedHeight: CGFloat = 96
     /// A hung app answers Accessibility queries slowly; don't hold up showing the HUD.
@@ -145,7 +147,7 @@ final class HUDPanelController {
         let lower = visible.minX + edgeMargin
         let upper = visible.maxX - width - edgeMargin
         guard upper >= lower else { return lower }
-        return min(max(minX, lower), upper)
+        return min(max(minX - horizontalPadding, lower), upper)
     }
 
     /// The insertion point (or selection) of the focused text element, in AppKit screen
@@ -268,7 +270,7 @@ private struct HUDView: View {
             }
         }
         .font(.system(size: 13))
-        .padding(.horizontal, 16)
+        .padding(.horizontal, HUDPanelController.horizontalPadding)
         .padding(.vertical, 12)
         .frame(width: 360, alignment: .leading)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
