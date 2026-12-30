@@ -15,6 +15,12 @@ if ! security find-identity -p codesigning | grep -q "\"$IDENTITY\""; then
   exit 1
 fi
 
+# The build cache records absolute paths, so it breaks when this folder has moved.
+if [ -f .build/release.yaml ] && ! grep -qF "$(pwd -P)/" .build/release.yaml; then
+  echo "bundle: the project folder moved; clearing the old build cache"
+  swift package clean
+fi
+
 swift build -c release
 bin="$(swift build -c release --show-bin-path)/$APP_NAME"
 
