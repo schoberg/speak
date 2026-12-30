@@ -195,17 +195,12 @@ private func drainConverter(_ state: TapState) {
     }
 }
 
-/// Peak and RMS of the first channel, for the silence check and the HUD meter.
+/// Peak and RMS of the loudest channel, for the silence check and the HUD meter.
 private func measure(_ buffer: AVAudioPCMBuffer, into state: TapState) {
-    guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
-    var peak: Float = 0
-    var sum: Float = 0
-    for i in 0..<Int(buffer.frameLength) {
-        let v = samples[i]
-        peak = max(peak, abs(v))
-        sum += v * v
-    }
-    state.record(rms: (sum / Float(buffer.frameLength)).squareRoot(), peak: peak)
+    guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { return }
+    let (rms, peak) = ChannelLevels.loudest(channels, channelCount: Int(buffer.format.channelCount),
+                                            frameCount: Int(buffer.frameLength), stride: buffer.stride)
+    state.record(rms: rms, peak: peak)
 }
 
 /// The converted buffer, passed to the transcriber inside `AudioFrames`.
