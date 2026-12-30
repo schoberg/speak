@@ -1,7 +1,9 @@
 #!/bin/sh
 # Runs the SpeakCore test suite. With only the Command Line Tools installed, the
 # Testing framework lives outside the default search paths, so point the compiler,
-# linker, and runtime at it. With Xcode selected (as on CI) a plain run works.
+# linker, and runtime at it. Their Testing+Foundation overlay also ships without its
+# Swift module, so it is turned off; the tests don't use it. With Xcode selected (as on
+# CI) a plain run works.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -11,6 +13,7 @@ case "$dev" in
     F="$dev/Library/Developer"
     exec swift test \
       -Xswiftc -F -Xswiftc "$F/Frameworks" \
+      -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
       -Xlinker -F -Xlinker "$F/Frameworks" \
       -Xlinker -rpath -Xlinker "$F/Frameworks" \
       -Xlinker -rpath -Xlinker "$F/usr/lib" \

@@ -13,9 +13,9 @@ struct ReturnAfterPasteTests {
         PressContext(pid: await env.frontmostPID(), focus: await env.focusedElement())
     }
 
-    /// Pastes "Hi" with auto-submit on and runs the clock until delivery finishes.
-    func deliverWithReturn(_ d: Deliverer, context: PressContext) async -> DeliveryOutcome? {
-        let task = Task { await d.deliver("Hi", context: context, pressReturn: true) }
+    /// Pastes `text` with auto-submit on and runs the clock until delivery finishes.
+    func deliverWithReturn(_ d: Deliverer, text: String = "Hi", context: PressContext) async -> DeliveryOutcome? {
+        let task = Task { await d.deliver(text, context: context, pressReturn: true) }
         return await clock.drive(task)
     }
 
@@ -60,7 +60,8 @@ struct ReturnAfterPasteTests {
 
     @Test func noReturnForEmptyText() async {
         let d = deliverer
-        #expect(await deliverWithReturn(d, context: await pressContext()) == .empty)
+        #expect(await deliverWithReturn(d, text: "", context: await pressContext()) == .empty)
+        #expect(env.pastes.isEmpty)
         #expect(env.returns == 0)
     }
 
